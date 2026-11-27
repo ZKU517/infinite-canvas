@@ -1,7 +1,8 @@
 import { commitHostTransaction } from "@workbench/lib/canvas/host-transaction";
 import type { CanvasSnapshot, CommandContext, PluginCommand } from "@infinite-canvas/plugin-sdk";
 import { canvasDeleteNodes, canvasGroupNodes, canvasUngroupNodes, commands, nodeDuplicate, nodeOpenPanel } from "@infinite-canvas/plugin-sdk/builtin";
-import { canGroupSelectedNodes } from "@infinite-canvas/shared/canvas/ops/groups";
+import { canGroupSelectedNodes, getGroupWrapRect } from "@infinite-canvas/shared/canvas/ops/groups";
+import type { CanvasDocumentOp } from "@infinite-canvas/shared/canvas/ops/apply";
 import { canvasNodeMedia } from "@infinite-canvas/shared/canvas/ops/archive-resources";
 import { CanvasNodeType } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { PluginError } from "@infinite-canvas/shared/plugins";
@@ -26,8 +27,20 @@ export function registerCanvasNodeActions(session: CanvasSession, onGroupedSelec
             title: "删除节点",
             enabled: ({ nodeIds }, context) => Boolean(getTargets(nodeIds, context)),
             run: async ({ nodeIds }, context) => {
-                getTargets(nodeIds, context);
-                return context.canvas!.transact([{ type: "delete_node", ids: nodeIds }], { selection: { nodeIds: [], connectionId: null } });
+                const { nodes, selected } = getTargets(nodeIds, context);
+                const remaining = nodes.filter((node) => !selected.has(node.id));
+                const affectedGroups = new Set<string>();
+                nodes.forEach((node) => {
+                    if (selected.has(node.id) && node.metadata?.groupId && !selected.has(node.metadata.groupId)) affectedGroups.add(node.metadata.groupId);
+                });
+                const ops: CanvasDocumentOp[] = [{ type: "delete_node", ids: nodeIds }];
+                affectedGroups.forEach((groupId) => {
+                    const members = remaining.filter((node) => node.metadata?.groupId === groupId);
+                    if (!members.length) return;
+                    const rect = getGroupWrapRect(members);
+                    ops.push({ type: "update_node", id: groupId, patch: { position: { x: rect.x, y: rect.y }, width: rect.width, height: rect.height } });
+                });
+                return context.canvas!.transact(ops, { selection: { nodeIds: [], connectionId: null } });
             },
         },
         {

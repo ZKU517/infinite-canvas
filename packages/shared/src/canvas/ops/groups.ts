@@ -1,6 +1,8 @@
 import { CanvasNodeType, type CanvasNodeData, type CanvasConnection } from "../schema/canvas.js";
 
-export function nodeBounds(nodes: CanvasNodeData[]) {
+export type GroupRectNode = Pick<CanvasNodeData, "id" | "type" | "position" | "width" | "height"> & { metadata?: { groupId?: string } };
+
+export function nodeBounds(nodes: readonly GroupRectNode[]) {
     return nodes.reduce(
         (acc, node) => ({
             left: Math.min(acc.left, node.position.x),
@@ -36,25 +38,16 @@ export function findGroupDropTarget(movedIds: Set<string>, nodes: CanvasNodeData
     return null;
 }
 
+/**
+ * Attaches dragged nodes to a group. Positions are kept as dropped and the caller re-fits the group
+ * afterwards, so dropping a node near/over the edge expands the group instead of pushing the node back.
+ */
 export function snapNodesIntoGroup(movedIds: Set<string>, nodes: CanvasNodeData[], group: CanvasNodeData) {
     const movingNodes = nodes.filter((node) => movedIds.has(node.id) && node.type !== CanvasNodeType.Group);
     if (!movingNodes.length) return nodes;
-    const pad = 24;
-    const bounds = nodeBounds(movingNodes);
-    const left = group.position.x + pad;
-    const top = group.position.y + pad;
-    const right = group.position.x + group.width - pad;
-    const bottom = group.position.y + group.height - pad;
-    // 节点比组大时扩大组去包住所有成员，而不是把节点挤进原来的范围。
-    const oversized = bounds.right - bounds.left > right - left || bounds.bottom - bounds.top > bottom - top;
-    const wrap = oversized ? getGroupWrapRect([...nodes.filter((node) => node.metadata?.groupId === group.id && !movedIds.has(node.id)), ...movingNodes]) : null;
-    const grown = wrap ? { x: Math.min(group.position.x, wrap.x), y: Math.min(group.position.y, wrap.y), right: Math.max(group.position.x + group.width, wrap.x + wrap.width), bottom: Math.max(group.position.y + group.height, wrap.y + wrap.height) } : null;
-    const dx = oversized ? 0 : bounds.left < left ? left - bounds.left : bounds.right > right ? right - bounds.right : 0;
-    const dy = oversized ? 0 : bounds.top < top ? top - bounds.top : bounds.bottom > bottom ? bottom - bounds.bottom : 0;
     return nodes.map((node) => {
-        if (grown && node.id === group.id) return { ...node, position: { x: grown.x, y: grown.y }, width: grown.right - grown.x, height: grown.bottom - grown.y };
         if (!movedIds.has(node.id) || node.type === CanvasNodeType.Group) return node;
-        return { ...node, position: { x: node.position.x + dx, y: node.position.y + dy }, metadata: { ...node.metadata, groupId: group.id } };
+        return { ...node, metadata: { ...node.metadata, groupId: group.id } };
     });
 }
 
@@ -70,7 +63,32 @@ export function collectGroupMemberNodes(selectedIds: Set<string>, nodes: CanvasN
     return nodes.filter((node) => node.type !== CanvasNodeType.Group && (selectedIds.has(node.id) || (node.metadata?.groupId != null && groups.has(node.metadata.groupId))));
 }
 
-export function getGroupWrapRect(members: CanvasNodeData[]) {
+/** Re-fits one group to its current members (same padding as group creation). */
+export function fitGroupBounds(group: CanvasNodeData, nodes: CanvasNodeData[]) {
+    if (group.type !== CanvasNodeType.Group) return null;
+    const members = nodes.filter((node) => node.id !== group.id && node.metadata?.groupId === group.id);
+    if (!members.length) return null;
+    const rect = getGroupWrapRect(members);
+    if (Math.abs(group.position.x - rect.x) < 0.5 && Math.abs(group.position.y - rect.y) < 0.5 && Math.abs(group.width - rect.width) < 0.5 && Math.abs(group.height - rect.height) < 0.5) return null;
+    return { ...group, position: { x: rect.x, y: rect.y }, width: rect.width, height: rect.height };
+}
+
+/** Keeps group edges tight around their children; groupIds limits the work to touched groups. */
+export function fitGroupsToMembers(nodes: CanvasNodeData[], groupIds?: Iterable<string>) {
+    const ids = groupIds ? new Set(groupIds) : null;
+    let changed = false;
+    const next = nodes.map((node) => {
+        if (node.type !== CanvasNodeType.Group) return node;
+        if (ids && !ids.has(node.id)) return node;
+        const fitted = fitGroupBounds(node, nodes);
+        if (!fitted) return node;
+        changed = true;
+        return fitted;
+    });
+    return changed ? next : nodes;
+}
+
+export function getGroupWrapRect(members: readonly GroupRectNode[]) {
     const bounds = nodeBounds(members);
     return {
         x: bounds.left - GROUP_WRAP_PADDING,

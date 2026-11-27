@@ -55,6 +55,7 @@ import { useCanvasProjectMenu } from "@workbench/pages/canvas/hooks/use-canvas-p
 import { registerCanvasMediaImport } from "@workbench/lib/canvas/media-import";
 import { registerCanvasAssetInsert } from "@workbench/lib/canvas/asset-insert";
 import { registerCanvasNodeActions } from "@workbench/lib/canvas/node-actions";
+import { cloneNodeForCopy } from "@workbench/lib/canvas/node-copy";
 import { registerCanvasNodeMenus } from "@workbench/lib/canvas/node-menus";
 import { registerCanvasNodeCreation } from "@workbench/lib/canvas/node-creation";
 import { registerCanvasCreationMenus } from "@workbench/lib/canvas/node-creation-menus";
@@ -64,7 +65,7 @@ import { registerCanvasClear } from "@workbench/lib/canvas/canvas-clear";
 import { registerCanvasViewCommands } from "@workbench/lib/canvas/canvas-view-commands";
 import { getGroupResourceNodes, getNodeMediaResource, isCanvasReferenceNode } from "@workbench/lib/canvas/canvas-resource-references";
 import { canvasNeighbors } from "@workbench/lib/canvas/graph-index";
-import { canGroupSelectedNodes, canUngroupSelectedNodes, findContainingGroupId, findGroupDropTarget, snapNodesIntoGroup } from "@infinite-canvas/shared/canvas/ops/groups";
+import { canGroupSelectedNodes, canUngroupSelectedNodes, findContainingGroupId, findGroupDropTarget, fitGroupsToMembers, snapNodesIntoGroup } from "@infinite-canvas/shared/canvas/ops/groups";
 import { getConnectionTargetAnchor, normalizeConnection } from "@workbench/lib/canvas/canvas-node-geometry";
 import {
     audioExtension,
@@ -153,6 +154,9 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
         // Keyed by node id so drag frames look positions up in O(1) instead of scanning the array per node.
         initialSelectedNodes: Map<string, { x: number; y: number }>;
         movedIds: Set<string>;
+        // Alt+drag duplicates the selection on the first movement; originals stay put.
+        altDuplicate: boolean;
+        altDuplicated: boolean;
     }>({
         isDraggingNode: false,
         hasMoved: false,
@@ -160,6 +164,8 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
         startY: 0,
         initialSelectedNodes: new Map(),
         movedIds: new Set(),
+        altDuplicate: false,
+        altDuplicated: false,
     });
 
     const currentProject = useCanvasStore((state) => state.projects.find((project) => project.id === projectId));
@@ -702,6 +708,11 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
             setContextMenu(null);
             setHoveredNodeId(null);
             setSelectedConnectionId(null);
+            // Alt+drag on an already selected node keeps the whole selection for duplication.
+            if (event.altKey && selectedNodeIdsRef.current.has(nodeId)) {
+                pendingSelectionRef.current = new Set(selectedNodeIdsRef.current);
+                return;
+            }
             const { nextSelected } = selectNodeByEvent(event, nodeId);
             pendingSelectionRef.current = nextSelected;
         },
@@ -731,11 +742,44 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
             startY: event.clientY,
             initialSelectedNodes,
             movedIds: new Set(initialSelectedNodes.keys()),
+            altDuplicate: event.altKey,
+            altDuplicated: false,
         };
         previewRef.current = session.beginPreview();
         nodeDraggingRef.current = true;
         setIsNodeDragging(true);
     }, []);
+
+    // Alt+drag: clone the dragged selection inside the drag preview; originals stay in the document until commit.
+    const duplicateDragSelection = useCallback((ids: Set<string>) => {
+        const preview = previewRef.current;
+        if (!preview) return null;
+        const sources = nodesRef.current.filter((node) => ids.has(node.id));
+        if (!sources.length) return null;
+        const idMap = new Map(sources.map((node) => [node.id, nanoid()]));
+        const copies = sources.map((source) => {
+            const node = cloneNodeForCopy(source);
+            let metadata = node.metadata;
+            // Only keep group membership when the group itself is part of the duplicated selection.
+            if (metadata?.groupId !== undefined) metadata = { ...metadata, groupId: idMap.get(metadata.groupId) };
+            return { ...node, id: idMap.get(source.id)!, position: { ...source.position }, metadata };
+        });
+        const edges = session.getSnapshot().connections
+            .filter((connection) => idMap.has(connection.fromNodeId) && idMap.has(connection.toNodeId))
+            .map((connection) => ({ ...connection, id: nanoid(), fromNodeId: idMap.get(connection.fromNodeId)!, toNodeId: idMap.get(connection.toNodeId)! }));
+        try {
+            preview.update((document) => ({ ...document, nodes: [...document.nodes, ...copies], connections: [...document.connections, ...edges] }));
+        } catch (error) {
+            if (!session.signal.aborted) console.error("[canvas] duplicate drag cancelled", error);
+            return null;
+        }
+        const positions = new Map(copies.map((node) => [node.id, { x: node.position.x, y: node.position.y }]));
+        dragRef.current.initialSelectedNodes = positions;
+        dragRef.current.movedIds = new Set(positions.keys());
+        dragRef.current.altDuplicated = true;
+        setSelectedNodeIds(new Set(positions.keys()));
+        return positions;
+    }, [session]);
 
     const finishNodeDrag = useCallback((clientX?: number, clientY?: number) => {
         if (rafRef.current) {
@@ -762,14 +806,28 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                         const initial = initialPositions.get(node.id);
                         return initial ? { ...node, position: { x: initial.x + dx, y: initial.y + dy } } : node;
                     });
+                    // Groups the dragged nodes leave (or enter) need their edges re-fitted after the drop.
+                    const affectedGroups = new Set<string>();
+                    document.nodes.forEach((node) => {
+                        if (movedIds.has(node.id) && node.metadata?.groupId) affectedGroups.add(node.metadata.groupId);
+                    });
                     const targetGroup = findGroupDropTarget(movedIds, moved);
-                    if (targetGroup) return { ...document, nodes: snapNodesIntoGroup(movedIds, moved, targetGroup) };
-                    return { ...document, nodes: moved.map((node) => {
-                        if (!movedIds.has(node.id) || node.type === CanvasNodeType.Group) return node;
-                        const groupId = findContainingGroupId(node, moved);
-                        if (node.metadata?.groupId === groupId) return node;
-                        return { ...node, metadata: { ...node.metadata, groupId } };
-                    }) };
+                    let next: CanvasNodeData[];
+                    if (targetGroup) {
+                        affectedGroups.add(targetGroup.id);
+                        next = snapNodesIntoGroup(movedIds, moved, targetGroup);
+                    } else {
+                        next = moved.map((node) => {
+                            if (!movedIds.has(node.id) || node.type === CanvasNodeType.Group) return node;
+                            const groupId = findContainingGroupId(node, moved);
+                            if (node.metadata?.groupId === groupId) return node;
+                            return { ...node, metadata: { ...node.metadata, groupId } };
+                        });
+                    }
+                    next.forEach((node) => {
+                        if (movedIds.has(node.id) && node.metadata?.groupId) affectedGroups.add(node.metadata.groupId);
+                    });
+                    return { ...document, nodes: fitGroupsToMembers(next, affectedGroups) };
                 });
                 previewRef.current!.commit({ kind: "ui" });
             } catch (error) { if (!session.signal.aborted) console.error("[canvas] drag cancelled", error); }
@@ -783,6 +841,8 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
         dragRef.current.hasMoved = false;
         dragRef.current.initialSelectedNodes = new Map();
         dragRef.current.movedIds = new Set();
+        dragRef.current.altDuplicate = false;
+        dragRef.current.altDuplicated = false;
         if (wasClick && clickedNodeId) {
             const clickedNode = nodesRef.current.find((node) => node.id === clickedNodeId);
             const clickedDefinition = clickedNode ? getNodeDefinition(clickedNode.type) : undefined;
@@ -804,13 +864,17 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
             const currentViewport = viewportRef.current;
 
             if (dragRef.current.isDraggingNode) {
+                if (Math.abs(event.clientX - dragRef.current.startX) > 3 || Math.abs(event.clientY - dragRef.current.startY) > 3) {
+                    dragRef.current.hasMoved = true;
+                }
+                // Alt+drag: clone the selection once the pointer actually moves, then keep dragging the copies.
+                if (dragRef.current.altDuplicate && dragRef.current.hasMoved && !dragRef.current.altDuplicated) {
+                    duplicateDragSelection(dragRef.current.movedIds);
+                }
                 const dx = (event.clientX - dragRef.current.startX) / currentViewport.k;
                 const dy = (event.clientY - dragRef.current.startY) / currentViewport.k;
                 const initialPositions = dragRef.current.initialSelectedNodes;
                 const movedIds = dragRef.current.movedIds;
-                if (Math.abs(event.clientX - dragRef.current.startX) > 3 || Math.abs(event.clientY - dragRef.current.startY) > 3) {
-                    dragRef.current.hasMoved = true;
-                }
 
                 // Drop-target detection and node updates both run once per frame; mousemove can fire far more often than the display refreshes.
                 if (rafRef.current) cancelAnimationFrame(rafRef.current);
@@ -820,12 +884,20 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                         return initial ? { ...node, position: { x: initial.x + dx, y: initial.y + dy } } : node;
                     });
                     setDropTargetGroupId(findGroupDropTarget(movedIds, previewNodes)?.id || null);
-                    try { previewRef.current!.update((document) => ({ ...document, nodes:
-                        document.nodes.map((node) => {
+                    try { previewRef.current!.update((document) => {
+                        const moved = document.nodes.map((node) => {
                             const initial = initialPositions.get(node.id);
                             return initial ? { ...node, position: { x: initial.x + dx, y: initial.y + dy } } : node;
-                        }),
-                    })); } catch (error) { console.error("[canvas] drag cancelled", error); }
+                        });
+                        // The group being left keeps its bounds during the drag (so the node can leave it);
+                        // only a different group being entered expands live to preview the incoming member.
+                        const currentGroupIds = new Set<string>();
+                        moved.forEach((node) => {
+                            if (movedIds.has(node.id) && node.metadata?.groupId) currentGroupIds.add(node.metadata.groupId);
+                        });
+                        const target = findGroupDropTarget(movedIds, moved);
+                        return { ...document, nodes: target && !currentGroupIds.has(target.id) ? fitGroupsToMembers(moved, [target.id]) : moved };
+                    }); } catch (error) { console.error("[canvas] drag cancelled", error); }
                     rafRef.current = null;
                 });
                 return;
@@ -838,7 +910,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                 setMouseWorld(screenToCanvas(event.clientX, event.clientY));
             }
         },
-        [finishNodeDrag, getConnectionDropTarget, screenToCanvas],
+        [duplicateDragSelection, finishNodeDrag, getConnectionDropTarget, screenToCanvas],
     );
 
     const handleGlobalPointerMove = useCallback(
@@ -1018,7 +1090,11 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
     );
 
     const handleNodeResize = useCallback((nodeId: string, width: number, height: number, position?: Position) => {
-        try { previewRef.current!.update((document) => ({ ...document, nodes: document.nodes.map((node) => (node.id === nodeId ? { ...node, width, height, position: position || node.position } : node)) })); }
+        try { previewRef.current!.update((document) => {
+            const resized = document.nodes.map((node) => (node.id === nodeId ? { ...node, width, height, position: position || node.position } : node));
+            const groupId = document.nodes.find((node) => node.id === nodeId)?.metadata?.groupId;
+            return { ...document, nodes: groupId ? fitGroupsToMembers(resized, [groupId]) : resized };
+        }); }
         catch (error) { console.error("[canvas] resize cancelled", error); }
     }, []);
 

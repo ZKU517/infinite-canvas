@@ -84,6 +84,8 @@ export const nodeMetadataSchema = z.object({
     webVideoTask: webVideoTaskSchema.optional(),
     groupId: z.string().optional(),
     interactive: z.boolean().optional(),
+    // Slice produced by the grid split tool; siblings share sourceNodeId/rows/columns and can be stitched back.
+    splitGrid: z.object({ sourceNodeId: z.string(), rows: z.number(), columns: z.number(), row: z.number(), column: z.number() }).optional(),
 }).passthrough();
 export type CanvasNodeMetadata = z.infer<typeof nodeMetadataSchema>;
 export type CanvasTaskBinding = NonNullable<CanvasNodeMetadata["tasks"]>[number];

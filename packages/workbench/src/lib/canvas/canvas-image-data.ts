@@ -42,6 +42,36 @@ export async function splitImage(resource: Pick<CanvasNodeResource, "storageKey"
     return pieces;
 }
 
+export type ImageStitchCell = { row: number; column: number; resource: Pick<CanvasNodeResource, "storageKey" | "url"> };
+
+/** Draws split slices back into their grid: per-column max width, per-row max height, white gaps. */
+export async function stitchImages(cells: ImageStitchCell[], rows: number, columns: number, signal?: AbortSignal) {
+    const loaded = await Promise.all(cells.map(async (cell) => ({ ...cell, image: await loadImage(cell.resource, signal) })));
+    signal?.throwIfAborted();
+    const columnCount = Math.max(1, Math.floor(columns));
+    const rowCount = Math.max(1, Math.floor(rows));
+    const columnWidths = Array.from({ length: columnCount }, (_, column) => Math.max(1, ...loaded.filter((cell) => cell.column === column).map((cell) => cell.image.width)));
+    const rowHeights = Array.from({ length: rowCount }, (_, row) => Math.max(1, ...loaded.filter((cell) => cell.row === row).map((cell) => cell.image.height)));
+    const width = columnWidths.reduce((sum, value) => sum + value, 0);
+    const height = rowHeights.reduce((sum, value) => sum + value, 0);
+    if (width > 32767 || height > 32767 || width * height > 268_000_000) throw new Error("拼接尺寸过大");
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("图片处理失败");
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, width, height);
+    const columnX = columnWidths.map((_, index) => columnWidths.slice(0, index).reduce((sum, value) => sum + value, 0));
+    const rowY = rowHeights.map((_, index) => rowHeights.slice(0, index).reduce((sum, value) => sum + value, 0));
+    loaded.forEach((cell) => {
+        const x = columnX[cell.column] ?? 0;
+        const y = rowY[cell.row] ?? 0;
+        context.drawImage(cell.image, x, y, cell.image.width, cell.image.height);
+    });
+    return pngBlob(canvas);
+}
+
 function buildSplitCuts(lines: number[] | undefined, size: number, count: number) {
     if (!lines?.length) return Array.from({ length: count + 1 }, (_, index) => Math.floor((index * size) / count));
     return [0, ...lines.map((line) => Math.round(line * size)).filter((line) => line > 0 && line < size).sort((a, b) => a - b), size];

@@ -15,7 +15,7 @@ import { CanvasNodeSplitDialog } from "@workbench/components/canvas/canvas-node-
 import { CanvasNodeUpscaleDialog } from "@workbench/components/canvas/canvas-node-upscale-dialog";
 import type { CanvasSession } from "@workbench/lib/canvas/canvas-session";
 import { prepareImage } from "@workbench/lib/canvas/canvas-session-media";
-import { cropImage, splitImage, upscaleImage } from "@workbench/lib/canvas/canvas-image-data";
+import { cropImage, splitImage, stitchImages, upscaleImage } from "@workbench/lib/canvas/canvas-image-data";
 import { fitNodeSize } from "@workbench/lib/canvas/canvas-node-size";
 import { imageMetadata } from "@workbench/lib/canvas/canvas-node-factory";
 import { readNodeResource } from "@workbench/lib/canvas/node-registry";
@@ -74,7 +74,11 @@ async function editImage(session: CanvasSession, nodeId: string, edit: ImageEdit
                     id: nanoid(), type: CanvasNodeType.Image,
                     title: edit.tool === "split" ? `${node.title || "图片"} ${piece.row + 1}-${piece.column + 1}` : edit.tool === "crop" ? "裁剪图片" : "放大图片",
                     position: { x: node.position.x + node.width + 96 + piece.column * (size.width + 16), y: node.position.y + piece.row * (size.height + 16) },
-                    ...size, metadata: { ...imageMetadata(image), prompt: node.metadata?.prompt },
+                    ...size, metadata: {
+                        ...imageMetadata(image),
+                        prompt: node.metadata?.prompt,
+                        ...(edit.tool === "split" ? { splitGrid: { sourceNodeId: node.id, rows: edit.params.rows, columns: edit.params.columns, row: piece.row, column: piece.column } } : {}),
+                    },
                 } satisfies CanvasNodeData;
             } catch (error) { controller.abort(error); throw error; }
         }));
@@ -100,12 +104,47 @@ async function editImage(session: CanvasSession, nodeId: string, edit: ImageEdit
     }
 }
 
+async function stitchNodeSlices(session: CanvasSession, nodeId: string, context: CommandContext) {
+    context.signal.throwIfAborted();
+    if (session.signal.aborted || context.canvas?.projectId !== session.projectId) throw new PluginError("PLUGIN_PROJECT_CHANGED");
+    const canvas = context.canvas!;
+    const nodes = canvas.getNodes();
+    const node = nodes.find((item) => item.id === nodeId);
+    const grid = node?.metadata?.splitGrid;
+    if (!node || !grid) throw new PluginError("PLUGIN_NOT_FOUND");
+    const slices = nodes.filter((item) => {
+        const cell = item.metadata?.splitGrid;
+        return item.type === CanvasNodeType.Image && cell?.sourceNodeId === grid.sourceNodeId && cell.rows === grid.rows && cell.columns === grid.columns;
+    });
+    if (slices.length < 2) throw new PluginError("PLUGIN_NOT_FOUND");
+    const cells = slices.map((slice) => {
+        const cell = slice.metadata!.splitGrid!;
+        const resource = readNodeResource(slice, "execute", context.scope);
+        if (resource?.kind !== "image" || (!resource.storageKey && !resource.url)) throw new PluginError("PLUGIN_NOT_FOUND");
+        return { row: cell.row, column: cell.column, resource: { storageKey: resource.storageKey, url: resource.url } };
+    });
+    const blob = await stitchImages(cells, grid.rows, grid.columns, context.signal);
+    context.signal.throwIfAborted();
+    const image = await prepareImage(blob, context.signal);
+    const size = fitNodeSize(image.width, image.height);
+    const child: CanvasNodeData = {
+        id: nanoid(), type: CanvasNodeType.Image, title: "拼接结果",
+        position: { x: node.position.x + node.width + 96, y: node.position.y }, ...size,
+        metadata: { ...imageMetadata(image), prompt: node.metadata?.prompt },
+    };
+    const snapshot = commitHostTransaction(canvas, [{ type: "add_node", node: child }], { selection: { nodeIds: [child.id], connectionId: null } });
+    context.signal.throwIfAborted();
+    await registerCanvasNodeAsset(child, "上传");
+    return snapshot;
+}
+
 export function registerImageNodeEdits(session: CanvasSession, openEditor: (tool: ImageTool, node: ReadonlyCanvasNode, context: CommandContext) => void, setDialogNodeId: Dispatch<SetStateAction<string | null>>) {
     return bindHostActions(session, {
         nodeOpenImageEditor: ({ nodeId, tool }, context) => { openEditor(tool, imageTarget(session, nodeId, context).node, context); },
         nodeCropImage: ({ nodeId, crop }, context) => editImage(session, nodeId, { tool: "crop", crop }, context, setDialogNodeId),
         nodeSplitImage: ({ nodeId, params }, context) => editImage(session, nodeId, { tool: "split", params }, context, setDialogNodeId),
         nodeUpscaleImage: ({ nodeId, params }, context) => editImage(session, nodeId, { tool: "upscale", params }, context, setDialogNodeId),
+        nodeStitchImage: ({ nodeId }, context) => stitchNodeSlices(session, nodeId, context),
     });
 }
 

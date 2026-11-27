@@ -19,6 +19,7 @@ export type HostActionMap = {
     nodeOpenImageEditor: [Nodes & { tool: "crop" | "split" | "upscale" | "angle" | "mask" }, void];
     nodeCropImage: [Nodes & { crop: ImageCropRect }, CanvasSnapshot];
     nodeSplitImage: [Nodes & { params: ImageSplitParams }, CanvasSnapshot];
+    nodeStitchImage: [Nodes, CanvasSnapshot];
     nodeUpscaleImage: [Nodes & { params: ImageUpscaleParams }, CanvasSnapshot];
     nodeGenerateImageAngle: [Nodes & { params: ImageAngleParams }, CanvasSnapshot];
     nodeEditImageMask: [Nodes & { prompt: string; maskDataUrl: string; generate: boolean }, CanvasSnapshot];

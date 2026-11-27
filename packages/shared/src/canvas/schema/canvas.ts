@@ -86,6 +86,12 @@ export const nodeMetadataSchema = z.object({
     interactive: z.boolean().optional(),
     // Slice produced by the grid split tool; siblings share sourceNodeId/rows/columns and can be stitched back.
     splitGrid: z.object({ sourceNodeId: z.string(), rows: z.number(), columns: z.number(), row: z.number(), column: z.number() }).optional(),
+    // Table node rows: image/text inputs zipped into per-row prompts, plus manual rows.
+    tableRows: z.array(z.object({
+        id: z.string(), prompt: z.string(),
+        imageStorageKey: z.string().optional(), imageUrl: z.string().optional(),
+        sourceNodeId: z.string().optional(), promptSourceNodeId: z.string().optional(), promptLineIndex: z.number().optional(),
+    })).optional(),
 }).passthrough();
 export type CanvasNodeMetadata = z.infer<typeof nodeMetadataSchema>;
 export type CanvasTaskBinding = NonNullable<CanvasNodeMetadata["tasks"]>[number];

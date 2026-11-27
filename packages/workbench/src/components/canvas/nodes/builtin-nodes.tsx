@@ -14,6 +14,7 @@ import { GroupContent } from "./group";
 import { registerBuiltinImageTools } from "./builtin-image-tools";
 import { registerBuiltinMediaTools } from "./builtin-media-tools";
 import { registerBuiltinNodeTools } from "./builtin-node-tools";
+import { registerTableNode } from "./table";
 import { hasNodeMedia } from "@workbench/lib/media-source";
 
 const iconClass = "size-4";
@@ -37,6 +38,7 @@ export function registerBuiltinNodes() {
     registerBuiltinImageTools();
     registerBuiltinMediaTools();
     registerBuiltinNodeTools();
+    registerTableNode();
     for (const kind of ["text", "image", "video", "audio"] as const) builtinPlugin.extensions.contribute(nodeResources, {
         id: `builtin:${kind}-resource`,
         value: { resolve: (node, slotId): CanvasNodeResource | null => {

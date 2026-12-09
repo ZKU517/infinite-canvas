@@ -70,7 +70,7 @@ async function boot() {
 void boot().catch((error) => {
     console.error("[web] startup failed", error);
     const root = document.getElementById("root")!;
-    root.textContent = "暂时无法打开画布。请确认服务器可访问后重试。";
+    root.textContent = "暂时无法打开画布：" + (error instanceof Error ? error.message : String(error)) + "。请刷新重试。";
     const button = document.createElement("button");
     button.textContent = "重试";
     button.onclick = () => location.reload();

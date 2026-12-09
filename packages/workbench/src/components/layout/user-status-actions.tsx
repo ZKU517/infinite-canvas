@@ -13,6 +13,7 @@ import { usePluginStore } from "@workbench/stores/use-plugin-store";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import { applicationActionClassName, registerBuiltinApplicationActions } from "./builtin-application-actions";
 import { registerBuiltinCanvasLeadingActions } from "./builtin-canvas-leading-actions";
+import { NasAccountMenu } from "./nas-account-menu";
 
 registerBuiltinApplicationActions();
 registerBuiltinCanvasLeadingActions();
@@ -54,5 +55,6 @@ export function UserStatusActions({ showConfig = true, variant = "default", regi
                 }}>{icon}</button>}
             </div>;
         })}
+        <NasAccountMenu />
     </div>;
 }

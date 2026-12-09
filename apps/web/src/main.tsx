@@ -1,3 +1,4 @@
+import "./polyfills";
 import { startBrowser } from "@infinite-canvas/workbench/startup/browser";
 import { startNas } from "@infinite-canvas/workbench/startup/nas";
 
